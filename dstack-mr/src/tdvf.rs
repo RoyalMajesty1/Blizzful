@@ -6,9 +6,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use hex_literal::hex;
 use sha2::{Digest, Sha384};
 
+use crate::acpi::Tables;
 use crate::num::read_le;
-use crate::util::debug_print_log;
-use crate::{measure_log, measure_sha384, utf16_encode, Machine};
+use crate::{measure_log, measure_sha384, utf16_encode, Machine, RtmrLog};
 
 const PAGE_SIZE: u64 = 0x1000;
 const MR_EXTEND_GRANULARITY: usize = 0x100;
@@ -82,20 +82,30 @@ impl<'a> Tdvf<'a> {
         const TABLE_FOOTER_GUID: &str = "96b582de-1fb2-45f7-baea-a366c55a082d";
         const BYTES_AFTER_TABLE_FOOTER: usize = 32;
 
+        if fw.len() < BYTES_AFTER_TABLE_FOOTER {
+            bail!("TDVF firmware too small");
+        }
         let offset = fw.len() - BYTES_AFTER_TABLE_FOOTER;
         let encoded_footer_guid = encode_guid(TABLE_FOOTER_GUID)?;
+        if offset < 16 {
+            bail!("TDVF firmware offset too small for GUID");
+        }
         let guid = &fw[offset - 16..offset];
 
         if guid != encoded_footer_guid {
             bail!("Failed to parse TDVF metadata: Invalid footer GUID");
         }
 
+        if offset < 18 {
+            bail!("TDVF firmware offset too small for tables length");
+        }
         let tables_len =
             u16::from_le_bytes(fw[offset - 18..offset - 16].try_into().unwrap()) as usize;
-        if tables_len == 0 || tables_len > offset - 18 {
+        if tables_len == 0 || tables_len > offset.saturating_sub(18) {
             bail!("Failed to parse TDVF metadata: Invalid tables length");
         }
-        let tables = &fw[offset - 18 - tables_len..offset - 18];
+        let table_start = offset.saturating_sub(18).saturating_sub(tables_len);
+        let tables = &fw[table_start..offset - 18];
         let mut offset = tables.len();
 
         let mut data: Option<&[u8]> = None;
@@ -106,21 +116,28 @@ impl<'a> Tdvf<'a> {
             }
             let guid = &tables[offset - 16..offset];
             let entry_len = read_le::<u16>(tables, offset - 18, "entry length")? as usize;
-            if entry_len > offset - 18 {
+            if entry_len > offset.saturating_sub(18) {
                 bail!("Failed to parse TDVF metadata: Invalid entry length");
             }
             if guid == encoded_guid {
-                data = Some(&tables[offset - 18 - entry_len..offset - 18]);
+                let entry_start = offset.saturating_sub(18).saturating_sub(entry_len);
+                data = Some(&tables[entry_start..offset - 18]);
                 break;
             }
-            offset -= entry_len;
+            offset = offset.saturating_sub(entry_len);
         }
 
         let data = data.context("Failed to parse TDVF metadata: Missing TDVF metadata")?;
 
-        let tdvf_meta_offset =
+        if data.len() < 4 {
+            bail!("TDVF metadata data too small");
+        }
+        let tdvf_meta_offset_raw =
             u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) as usize;
-        let tdvf_meta_offset = fw.len() - tdvf_meta_offset;
+        if tdvf_meta_offset_raw > fw.len() {
+            bail!("TDVF metadata offset exceeds firmware size");
+        }
+        let tdvf_meta_offset = fw.len() - tdvf_meta_offset_raw;
         let tdvf_meta_desc = &fw[tdvf_meta_offset..tdvf_meta_offset + 16];
 
         if &tdvf_meta_desc[..4] != b"TDVF" {
@@ -223,14 +240,23 @@ impl<'a> Tdvf<'a> {
     }
 
     pub fn mrtd(&self, machine: &Machine) -> Result<Vec<u8>> {
-        self.compute_mrtd(if machine.two_pass_add_pages {
+        let opts = machine
+            .versioned_options()
+            .context("Failed to get versioned options")?;
+        self.compute_mrtd(if opts.two_pass_add_pages {
             PageAddOrder::TwoPass
         } else {
             PageAddOrder::SinglePass
         })
     }
 
+    #[allow(dead_code)]
     pub fn rtmr0(&self, machine: &Machine) -> Result<Vec<u8>> {
+        let (rtmr0_log, _) = self.rtmr0_log(machine)?;
+        Ok(measure_log(&rtmr0_log))
+    }
+
+    pub fn rtmr0_log(&self, machine: &Machine) -> Result<(RtmrLog, Tables)> {
         let td_hob_hash = self.measure_td_hob(machine.memory_size)?;
         let cfv_image_hash = hex!("344BC51C980BA621AAA00DA3ED7436F7D6E549197DFE699515DFA2C6583D95E6412AF21C097D473155875FFD561D6790");
         let boot000_hash = hex!("23ADA07F5261F12F34A0BD8E46760962D6B4D576A416F1FEA1C64BC656B1D28EACF7047AE6E967C58FD2A98BFA74C298");
@@ -242,23 +268,24 @@ impl<'a> Tdvf<'a> {
 
         // RTMR0 calculation
 
-        let rtmr0_log = vec![
-            td_hob_hash,
-            cfv_image_hash.to_vec(),
-            measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "SecureBoot")?,
-            measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "PK")?,
-            measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "KEK")?,
-            measure_tdx_efi_variable("D719B2CB-3D3A-4596-A3BC-DAD00E67656F", "db")?,
-            measure_tdx_efi_variable("D719B2CB-3D3A-4596-A3BC-DAD00E67656F", "dbx")?,
-            measure_sha384(&[0x00, 0x00, 0x00, 0x00]), // Separator
-            acpi_loader_hash,
-            acpi_rsdp_hash,
-            acpi_tables_hash,
-            measure_sha384(&[0x00, 0x00]), // BootOrder
-            boot000_hash.to_vec(),
-        ];
-        debug_print_log("RTMR0", &rtmr0_log);
-        Ok(measure_log(&rtmr0_log))
+        Ok((
+            vec![
+                td_hob_hash,
+                cfv_image_hash.to_vec(),
+                measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "SecureBoot")?,
+                measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "PK")?,
+                measure_tdx_efi_variable("8BE4DF61-93CA-11D2-AA0D-00E098032B8C", "KEK")?,
+                measure_tdx_efi_variable("D719B2CB-3D3A-4596-A3BC-DAD00E67656F", "db")?,
+                measure_tdx_efi_variable("D719B2CB-3D3A-4596-A3BC-DAD00E67656F", "dbx")?,
+                measure_sha384(&[0x00, 0x00, 0x00, 0x00]), // Separator
+                acpi_loader_hash,
+                acpi_rsdp_hash,
+                acpi_tables_hash,
+                measure_sha384(&[0x00, 0x00]), // BootOrder
+                boot000_hash.to_vec(),
+            ],
+            tables,
+        ))
     }
 
     fn measure_td_hob(&self, memory_size: u64) -> Result<Vec<u8>> {
@@ -301,16 +328,27 @@ impl<'a> Tdvf<'a> {
         let (_, last_start, last_end) = memory_acceptor.ranges.pop().expect("No ranges");
 
         for (accepted, start, end) in memory_acceptor.ranges {
+            if end < start {
+                bail!("Invalid memory range: end < start");
+            }
+            let size = end - start;
             if accepted {
-                add_memory_resource_hob(0x00, start, end - start);
+                add_memory_resource_hob(0x00, start, size);
             } else {
-                add_memory_resource_hob(0x07, start, end - start);
+                add_memory_resource_hob(0x07, start, size);
             }
         }
 
+        if last_end < last_start {
+            bail!("Invalid last memory range: end < start");
+        }
         if memory_size >= 0xB0000000 {
-            add_memory_resource_hob(0x07, last_start, 0x80000000u64 - last_start);
-            add_memory_resource_hob(0x07, 0x100000000, last_end - 0x80000000u64);
+            if last_start < 0x80000000u64 {
+                add_memory_resource_hob(0x07, last_start, 0x80000000u64 - last_start);
+            }
+            if last_end > 0x80000000u64 {
+                add_memory_resource_hob(0x07, 0x100000000, last_end - 0x80000000u64);
+            }
         } else {
             add_memory_resource_hob(0x07, last_start, last_end - last_start);
         }

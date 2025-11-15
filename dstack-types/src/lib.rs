@@ -39,6 +39,8 @@ pub struct AppCompose {
     pub no_instance_id: bool,
     #[serde(default = "default_true")]
     pub secure_time: bool,
+    #[serde(default)]
+    pub storage_fs: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -138,10 +140,12 @@ pub struct VmConfig {
     pub cpu_count: u32,
     pub memory_size: u64,
     // https://github.com/intel-staging/qemu-tdx/issues/1
-    #[serde(default)]
-    pub qemu_single_pass_add_pages: bool,
-    #[serde(default)]
-    pub pic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu_single_pass_add_pages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qemu_version: Option<String>,
     #[serde(default)]
     pub pci_hole64_size: u64,
     #[serde(default)]
@@ -152,6 +156,8 @@ pub struct VmConfig {
     pub num_nvswitches: u32,
     #[serde(default)]
     pub hotplug_off: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

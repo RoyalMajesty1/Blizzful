@@ -32,6 +32,7 @@ tailf.workspace = true
 tokio = { workspace = true, features = ["full"] }
 git-version.workspace = true
 rocket-apitoken.workspace = true
+serde_ini.workspace = true
 
 supervisor-client.workspace = true
 ra-rpc = { workspace = true, features = ["client", "rocket"] }
@@ -48,6 +49,7 @@ hex_fmt.workspace = true
 lspci.workspace = true
 base64.workspace = true
 serde-human-bytes.workspace = true
+size-parser = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 insta.workspace = true
